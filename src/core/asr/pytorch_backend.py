@@ -17,9 +17,11 @@ from ...config import (
     MODEL_NAME,
     MODEL_REVISION,
 )
+from ...utils.cancellation import ProcessingCancelled, raise_if_cancelled
 from ...utils.model_cache import hf_hub_cache_dir, hf_hub_offline, hf_repo_cache_name
 from ...utils.runtime_manager import bundled_hf_cache_dir
 from ..devices import best_torch_device, empty_accelerator_cache
+from ..runtime_options import parse_bool
 from .chunking import (
     AudioChunk,
     plan_audio_chunks,
@@ -71,6 +73,7 @@ class PyTorchBackend:
         revision: str | None = None,
         segmentation_mode: str | None = None,
         vad_segmenter_factory: Callable[..., VadSegmenter] | None = None,
+        energy_recovery: bool | None = None,
     ):
         self.model_name = model or MODEL_NAME
         self.model_revision = revision or MODEL_REVISION
@@ -84,6 +87,14 @@ class PyTorchBackend:
         self._inference_lock = threading.Lock()
         self.segmentation_mode = "not_run"
         self.segmentation_fallback_reason: str | None = None
+        self.energy_recovery = self.model_revision == "v4_rnnt" and (
+            parse_bool(os.getenv("ASR_EXPERIMENTAL_ENERGY_RECOVERY"), default=False)
+            if energy_recovery is None else energy_recovery
+        )
+        self._energy_detector = None
+        self.long_overlap_windows = self.model_revision == "v4_rnnt" and parse_bool(
+            os.getenv("ASR_EXPERIMENTAL_LONG_WINDOWS"), default=False
+        )
         self._logger: Callable[[str], None] | None = None
 
     def _huggingface_snapshot(self) -> Path | None:
@@ -363,7 +374,54 @@ class PyTorchBackend:
             if self._logger is not None:
                 self._logger(f"Внимание: {reason}")
 
-        if self.segmentation_strategy == "vad":
+        use_local_gain = False
+        if self.energy_recovery and total_seconds <= 35.0:
+            # Experimental, bounded to the duration range evaluated so far.
+            # Do not call transcribe_window here: the inference lock is held.
+            from .energy_regions import augment_speech_regions
+            from .speech_regions import speech_regions
+
+            raise_if_cancelled(cancel_check)
+            values = audio.numpy()
+            reason = None
+            if not total or float(np.max(np.abs(values))) < 1e-7:
+                self.segmentation_mode = "energy_recovery"
+                self.segmentation_fallback_reason = None
+                if progress_callback is not None:
+                    progress_callback(1.0, total_seconds, total_seconds)
+                self._empty_cache()
+                return []
+            try:
+                if self._energy_detector is None:
+                    from ..diarization.onnx_segmentation import OnnxSegmentation
+
+                    self._energy_detector = OnnxSegmentation(provider="cpu")
+                detected = self._energy_detector.infer(values)
+                regions = speech_regions(detected.probabilities, detected.window_starts,
+                                         detected.frame_step, total_seconds)
+                raise_if_cancelled(cancel_check)
+                if not regions:
+                    reason = "Energy recovery: no VAD regions"
+                elif vad_regions_miss_active_audio(values, regions, sample_rate=sample_rate):
+                    reason = "Energy recovery: VAD missed a long active interval"
+                else:
+                    regions, _ = augment_speech_regions(values, regions)
+            except ProcessingCancelled:
+                raise
+            except Exception as exc:
+                reason = f"Energy recovery VAD unavailable ({type(exc).__name__})"
+            raise_if_cancelled(cancel_check)
+            if reason is None:
+                self.segmentation_mode = "energy_recovery"
+                self.segmentation_fallback_reason = None
+                use_local_gain = True
+                chunks = overlap_chunks(regions, max_chunk_seconds=12.0)
+            else:
+                self.segmentation_mode = "overlap_chunks"
+                self.segmentation_fallback_reason = reason
+                warn(reason)
+                chunks = overlap_chunks([(0.0, total_seconds)], max_chunk_seconds=20.0)
+        elif self.segmentation_strategy == "vad":
             vad_device = resolve_vad_device(ASR_VAD_DEVICE)
             hf_token, segmenter_key = pyannote_vad_key(vad_device)
             try:
@@ -415,7 +473,10 @@ class PyTorchBackend:
                 "использовано разбиение по тихим точкам с перекрытием"
             )
             warn(self.segmentation_fallback_reason)
-            chunks = overlap_chunks([(0.0, total_seconds)], max_chunk_seconds=20.0)
+            chunks = overlap_chunks(
+                [(0.0, total_seconds)],
+                max_chunk_seconds=30.0 if self.long_overlap_windows else 20.0,
+            )
         else:
             self.segmentation_mode = "fixed_chunks"
             self.segmentation_fallback_reason = (
@@ -438,7 +499,12 @@ class PyTorchBackend:
             start = chunk.decode_start_sample
             end = chunk.decode_end_sample
             dtype = torch.float32 if self.model_revision in TRANSFORMERS_ASR_MODELS else model._dtype
-            wav = audio[start:end].to(device=model._device, dtype=dtype).unsqueeze(0)
+            window = audio[start:end]
+            if use_local_gain:
+                from .speech_regions import local_gain
+
+                window = torch.from_numpy(local_gain(window.numpy()))
+            wav = window.to(device=model._device, dtype=dtype).unsqueeze(0)
             length = torch.full([1], wav.shape[-1], device=model._device)
             encoded, encoded_len = model.forward(wav, length)
             text, relative_words = self._decode_chunk(model, encoded, encoded_len, length)
@@ -462,6 +528,9 @@ class PyTorchBackend:
         with self._inference_lock:
             self.model = None
             self._vad_cache.reset()
+            if self._energy_detector is not None:
+                self._energy_detector.unload()
+                self._energy_detector = None
             self.segmentation_mode = "not_run"
             self.segmentation_fallback_reason = None
             self._empty_cache()

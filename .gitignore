@@ -16,6 +16,10 @@ scripts/*
 !scripts/tui/gigaam-launcher.sh
 !scripts/__init__.py
 !scripts/benchmark_asr_backends.py
+!scripts/benchmark_energy_recovery.py
+!scripts/energy_recovery_fixture.json
+!scripts/benchmark_long_windows.py
+!scripts/long_windows_fixture.json
 !scripts/benchmark_diarization_backends.py
 !scripts/build_offline_models.py
 !scripts/native_worker_smoke.py
